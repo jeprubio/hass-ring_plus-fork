@@ -113,9 +113,13 @@ class RingAlarmConnection:
 
     async def _connect_once(self) -> None:
         ticket = await self._api.get_ws_ticket(self.location_id)
-        assets = [a for a in ticket.get("assets", []) if a.get("kind") == "base_station_v1"]
+        found = ticket.get("assets") or []
+        # Match by prefix, as ring-client-api does: other models use a different suffix than "_v1".
+        assets = [a for a in found if (a.get("kind") or "").startswith("base_station")]
         if not assets:
-            raise RingError("No Ring Alarm base station at this location")
+            kinds = ", ".join(sorted({str(a.get("kind")) for a in found})) or "none"
+            raise RingError(
+                f"No Ring Alarm base station at this location (asset kinds found: {kinds})")
         self.asset_id = assets[0]["uuid"]
         url = f"wss://{ticket['host']}/ws?authcode={ticket['ticket']}&ack=false"
         async with self._session.ws_connect(url, heartbeat=30) as ws:
