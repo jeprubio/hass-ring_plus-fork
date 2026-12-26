@@ -19,19 +19,29 @@ from .exceptions import RingError
 
 _LOGGER = logging.getLogger(__name__)
 
+RETRY_DELAY = 1  # seconds, doubled after each attempt until device data arrives
+MAX_RETRY_DELAY = 300
+# The websocket drops routinely (every 4 hours on one observed installation); only report
+# a disconnect when we have not recovered within this many seconds.
+DISCONNECT_GRACE = 60
+
 UpdateCallback = Callable[[], None]
 # (zid, impulse_type, data), e.g. ("panel-zid", "security-panel.not-ready", {"devices": [...]})
 ImpulseCallback = Callable[[str, str, dict[str, Any]], None]
 
 
 class RingAlarmConnection:
-    def __init__(self, session: aiohttp.ClientSession, api: RingApi, location_id: str) -> None:
+    def __init__(self, session: aiohttp.ClientSession, api: RingApi, location_id: str,
+                 disconnect_grace: float = DISCONNECT_GRACE) -> None:
         self._session = session
         self._api = api
         self.location_id = location_id
         self.devices: dict[str, dict[str, Any]] = {}  # zid -> flattened state
         self.asset_id: str | None = None
-        self.connected = False
+        self.connected = False  # stays True during short drops, see DISCONNECT_GRACE
+        self._disconnect_grace = disconnect_grace
+        self._disconnect_timer: asyncio.TimerHandle | None = None
+        self._retry_delay = RETRY_DELAY
         self._listeners: list[UpdateCallback] = []
         self._impulse_listeners: list[ImpulseCallback] = []
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -62,26 +72,44 @@ class RingAlarmConnection:
             raise RingError("Timed out waiting for Ring Alarm device list") from err
 
     async def stop(self) -> None:
+        self._cancel_disconnect_timer()
         if self._task:
             self._task.cancel()
             self._task = None
         if self._ws and not self._ws.closed:
             await self._ws.close()
 
+    def _cancel_disconnect_timer(self) -> None:
+        if self._disconnect_timer:
+            self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+
+    def _mark_connected(self) -> None:
+        """Device data arrived, so the connection really works (an open socket is not enough)."""
+        self._cancel_disconnect_timer()
+        self._retry_delay = RETRY_DELAY
+        self.connected = True
+
+    def _mark_disconnected(self) -> None:
+        self._disconnect_timer = None
+        self.connected = False
+        self._notify()
+
     async def _run(self) -> None:
-        delay = 1
         while True:
             try:
                 await self._connect_once()
-                delay = 1
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Ring alarm connection failed: %s", err)
-            self.connected = False
-            self._notify()
+            # One timer per outage: failed retries must not extend the grace period.
+            if self.connected and not self._disconnect_timer:
+                self._disconnect_timer = asyncio.get_running_loop().call_later(
+                    self._disconnect_grace, self._mark_disconnected)
+            delay = self._retry_delay
+            self._retry_delay = min(delay * 2, MAX_RETRY_DELAY)
             await asyncio.sleep(delay)
-            delay = min(delay * 2, 300)
 
     async def _connect_once(self) -> None:
         ticket = await self._api.get_ws_ticket(self.location_id)
@@ -92,7 +120,6 @@ class RingAlarmConnection:
         url = f"wss://{ticket['host']}/ws?authcode={ticket['ticket']}&ack=false"
         async with self._session.ws_connect(url, heartbeat=30) as ws:
             self._ws = ws
-            self.connected = True
             await self._send({"msg": "DeviceInfoDocGetList", "dst": self.asset_id})
             async for frame in ws:
                 if frame.type != aiohttp.WSMsgType.TEXT:
@@ -121,6 +148,7 @@ class RingAlarmConnection:
                         impulses += [(zid, i["impulseType"], i.get("data") or {})
                                      for i in (doc.get("impulse") or {}).get("v1") or []
                                      if isinstance(i, dict) and i.get("impulseType")]
+            self._mark_connected()
             self._ready.set()
             self._notify()
             for impulse in impulses:
@@ -133,7 +161,10 @@ class RingAlarmConnection:
             raise RingError("Ring Alarm websocket not connected")
         message["seq"] = self._seq
         self._seq += 1
-        await self._ws.send_str(json.dumps({"channel": "message", "msg": message}))
+        try:
+            await self._ws.send_str(json.dumps({"channel": "message", "msg": message}))
+        except (aiohttp.ClientError, ConnectionError) as err:
+            raise RingError(f"Ring Alarm websocket send failed: {err}") from err
 
     async def _command(self, zid: str, command_type: str, data: dict | None = None) -> None:
         # ring-client-api always sends a data object (default {}); the hub may ignore
