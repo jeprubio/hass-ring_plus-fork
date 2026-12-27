@@ -42,12 +42,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: RingConfigEntry) -> bool
     # Stop websockets before HA closes the shared HTTP session.
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_reload))
+    loaded_options = dict(entry.options)
+
+    async def _on_entry_update(hass: HomeAssistant, entry: RingConfigEntry) -> None:
+        # _save_token also updates the entry, about every 4 hours. Reloading for our own token
+        # would make every entity briefly unavailable; new options or a new login do need it.
+        if (dict(entry.options) != loaded_options
+                or entry.data[CONF_TOKEN] != auth.token.as_dict()):
+            await hass.config_entries.async_reload(entry.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(_on_entry_update))
     return True
-
-
-async def _reload(hass: HomeAssistant, entry: RingConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: RingConfigEntry) -> bool:

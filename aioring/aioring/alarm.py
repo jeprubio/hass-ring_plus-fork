@@ -21,8 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 
 RETRY_DELAY = 1  # seconds, doubled after each attempt until device data arrives
 MAX_RETRY_DELAY = 300
-# The websocket drops routinely (every 4 hours on one observed installation); only report
-# a disconnect when we have not recovered within this many seconds.
+# Only report a disconnect when we have not recovered within this many seconds.
 DISCONNECT_GRACE = 60
 
 UpdateCallback = Callable[[], None]
