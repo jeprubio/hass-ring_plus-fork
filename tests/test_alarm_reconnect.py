@@ -166,3 +166,20 @@ def test_command_on_dying_socket_raises_ring_error():
         with pytest.raises(RingError):
             await conn.set_mode("panel", "all")
     asyncio.run(run())
+
+
+def test_start_can_be_retried_after_timeout(fast_retry):
+    async def run():
+        ring = FakeRing()
+        ring.always = "ticket"
+        conn = RingAlarmConnection(ring, ring, "loc", disconnect_grace=GRACE)
+        with pytest.raises(RingError):
+            await conn.start(timeout=0.05)
+        attempts = ring.attempts
+        await asyncio.sleep(0.1)
+        assert ring.attempts == attempts  # nothing left running
+        ring.always = None
+        await conn.start(timeout=1)
+        assert conn.connected and "panel" in conn.devices
+        await conn.stop()
+    asyncio.run(run())

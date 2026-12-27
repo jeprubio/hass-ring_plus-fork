@@ -1,4 +1,5 @@
 """Runs only where Home Assistant is available: pip install pytest-homeassistant-custom-component."""
+import asyncio
 import time
 from pathlib import Path
 
@@ -6,7 +7,8 @@ import pytest
 
 pytest.importorskip("pytest_homeassistant_custom_component")
 
-from aioring import RingAlarmConnection, RingApi, RingAuth, Token  # noqa: E402
+from aioring import (  # noqa: E402
+    NoBaseStationError, RingAlarmConnection, RingApi, RingAuth, RingError, Token)
 from homeassistant.config_entries import ConfigEntryState  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
@@ -18,12 +20,20 @@ OPTIONS = {"device_types": ["alarm_panel", "cameras"]}
 @pytest.fixture
 def ring(monkeypatch):
     """Fake Ring: counts alarm connections and token refreshes."""
-    calls = {"start": 0, "refresh": 0}
+    calls = {"start": 0, "refresh": 0, "stop": 0, "start_errors": [], "camera_error": None,
+             "retry_gate": None}
 
     async def start(self, timeout=20):
         calls["start"] += 1
+        if calls["start"] > 1 and calls["retry_gate"]:
+            await calls["retry_gate"].wait()
+        if calls["start_errors"]:
+            raise calls["start_errors"].pop(0)
         self.devices = {"panel": dict(PANEL)}
         self.connected = True
+
+    async def stop(self):
+        calls["stop"] += 1
 
     async def refresh(self):
         calls["refresh"] += 1
@@ -32,6 +42,8 @@ def ring(monkeypatch):
 
     async def devices(self):
         await self._auth.access_token()  # as every real request does
+        if calls["camera_error"]:
+            raise calls["camera_error"]
         return {"stickup_cams": [dict(CAMERA)]}
 
     async def locations(self):
@@ -41,6 +53,7 @@ def ring(monkeypatch):
         return []
 
     monkeypatch.setattr(RingAlarmConnection, "start", start)
+    monkeypatch.setattr(RingAlarmConnection, "stop", stop)
     monkeypatch.setattr(RingAuth, "refresh", refresh)
     monkeypatch.setattr(RingApi, "get_devices", devices)
     monkeypatch.setattr(RingApi, "get_locations", locations)
@@ -50,7 +63,7 @@ def ring(monkeypatch):
 
 
 @pytest.fixture
-async def entry(hass, enable_custom_integrations, ring, monkeypatch):
+def new_entry(hass, enable_custom_integrations, ring, monkeypatch):
     import custom_components  # the test helper's own package, so add this repo's folder to it
     repo = str(Path(__file__).parents[1] / "custom_components")
     monkeypatch.setattr(custom_components, "__path__", [*custom_components.__path__, repo])
@@ -58,6 +71,12 @@ async def entry(hass, enable_custom_integrations, ring, monkeypatch):
         "username": "u", "hardware_id": "h",
         "token": {"access_token": "a", "refresh_token": "r", "expires_at": time.time() + 14400}})
     entry.add_to_hass(hass)
+    return entry
+
+
+@pytest.fixture
+async def entry(hass, new_entry):
+    entry = new_entry
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert hass.states.get("alarm_control_panel.alarm").state == "disarmed"
@@ -90,3 +109,45 @@ async def test_new_login_reloads(hass, entry, ring):
     await hass.async_block_till_done()
     assert ring["start"] == 2
     assert entry.runtime_data.api._auth.token.access_token == "new"
+
+
+async def test_alarm_silent_at_startup_is_added_later(hass, new_entry, ring):
+    ring["start_errors"] = [RingError("timeout"), RingError("timeout")]
+    ring["retry_gate"] = asyncio.Event()
+    assert await hass.config_entries.async_setup(new_entry.entry_id)
+    assert hass.states.get("camera.cam") is not None  # the rest works meanwhile
+    assert hass.states.get("alarm_control_panel.alarm") is None
+    ring["retry_gate"].set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    # setup, failed background attempt, successful one, then the reload
+    assert ring["start"] == 4
+    assert hass.states.get("alarm_control_panel.alarm").state == "disarmed"
+    assert hass.states.get("camera.cam").state != "unavailable"
+
+
+@pytest.mark.parametrize("errors", [
+    [NoBaseStationError("none")], [RingError("timeout"), NoBaseStationError("none")]])
+async def test_location_without_alarm_is_not_retried(hass, new_entry, ring, errors):
+    ring["start_errors"] = list(errors)
+    assert await hass.config_entries.async_setup(new_entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ring["start"] == len(errors)
+    assert new_entry.state is ConfigEntryState.LOADED
+
+
+async def test_unload_cancels_background_retry(hass, new_entry, ring):
+    ring["start_errors"] = [RingError("timeout")]
+    ring["retry_gate"] = asyncio.Event()  # never set: the hub stays silent
+    assert await hass.config_entries.async_setup(new_entry.entry_id)
+    assert ring["start"] == 2 and ring["stop"] == 0
+    assert await hass.config_entries.async_unload(new_entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ring["start"] == 2 and ring["stop"] == 1
+    assert new_entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_camera_failure_closes_alarm_connection(hass, new_entry, ring):
+    ring["camera_error"] = RuntimeError("down")
+    assert not await hass.config_entries.async_setup(new_entry.entry_id)
+    assert new_entry.state is ConfigEntryState.SETUP_RETRY
+    assert ring["start"] == ring["stop"] == 1

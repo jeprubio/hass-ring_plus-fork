@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from aioring import RingAlarmConnection, RingApi, RingError
+from aioring import NoBaseStationError, RingAlarmConnection, RingApi, RingError
 from aioring.devices import ALARM_CATEGORIES, alarm_category
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -17,6 +17,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .const import CAMERA_POLL_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+ALARM_RETRY_TIMEOUT = 300  # seconds per background attempt; the connection backs off itself
 
 CAMERA_KEYS = {  # clients_api key -> category
     "doorbots": "doorbells", "authorized_doorbots": "doorbells",
@@ -112,6 +114,23 @@ class RingData:
             await conn.stop()
 
 
+async def _reload_when_alarm_answers(hass: HomeAssistant, entry: ConfigEntry,
+                                     conn: RingAlarmConnection) -> None:
+    """Keep trying an alarm that did not answer during setup, then reload to add its entities."""
+    try:
+        while True:
+            try:
+                await conn.start(ALARM_RETRY_TIMEOUT)
+                break
+            except NoBaseStationError:
+                return
+            except RingError as err:
+                _LOGGER.debug("Ring Alarm still not answering: %s", err)
+    finally:
+        await conn.stop()
+    hass.config_entries.async_schedule_reload(entry.entry_id)
+
+
 async def async_setup_data(hass: HomeAssistant, entry: ConfigEntry, api: RingApi,
                            categories: set[str]) -> RingData:
     data = RingData(api, categories)
@@ -120,12 +139,22 @@ async def async_setup_data(hass: HomeAssistant, entry: ConfigEntry, api: RingApi
             conn = RingAlarmConnection(async_get_clientsession(hass), api, loc["location_id"])
             try:
                 await conn.start()
-            except RingError as err:
+            except NoBaseStationError as err:
                 _LOGGER.debug("No alarm at %s: %s", loc.get("name"), err)
+                continue
+            except RingError as err:
+                # Do not fail the whole setup: cameras and other locations still work.
+                _LOGGER.warning("A Ring Alarm did not answer, retrying in the background: %s", err)
+                entry.async_create_background_task(
+                    hass, _reload_when_alarm_answers(hass, entry, conn), "ring_plus alarm retry")
                 continue
             data.alarms[loc["location_id"]] = conn
             data.locations[loc["location_id"]] = loc.get("name", loc["location_id"])
     if categories & {"cameras", "doorbells"}:
         data.cameras = RingCameraCoordinator(hass, entry, api, categories)
-        await data.cameras.async_config_entry_first_refresh()
+        try:
+            await data.cameras.async_config_entry_first_refresh()
+        except Exception:
+            await data.async_shutdown()  # Home Assistant retries setup with new connections
+            raise
     return data

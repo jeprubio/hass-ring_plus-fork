@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from aioring.alarm import RingAlarmConnection
-from aioring.exceptions import RingError
+from aioring.exceptions import NoBaseStationError, RingError
 
 
 class SocketOpened(Exception):
@@ -50,3 +50,18 @@ def test_missing_base_station_error_lists_kinds_only(assets, kinds):
         _connect(assets)
     assert f"(asset kinds found: {kinds})" in str(err.value)
     assert "secret" not in str(err.value)
+
+
+@pytest.mark.parametrize(("assets", "no_alarm"), [
+    ([], True),
+    ([{"kind": "base_station_v1", "uuid": "hub"}], False),  # it exists but does not answer
+])
+def test_start_tells_missing_alarm_from_silent_one(assets, no_alarm):
+    async def run():
+        ring = FakeRing(assets)
+        conn = RingAlarmConnection(ring, ring, "loc")
+        with pytest.raises(RingError) as err:
+            await conn.start(timeout=0.05)
+        assert isinstance(err.value, NoBaseStationError) is no_alarm
+        assert conn._task is None
+    asyncio.run(run())

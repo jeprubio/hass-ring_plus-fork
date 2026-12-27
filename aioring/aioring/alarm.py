@@ -15,7 +15,7 @@ import aiohttp
 
 from .api import RingApi
 from .devices import flatten_doc
-from .exceptions import RingError
+from .exceptions import NoBaseStationError, RingError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ class RingAlarmConnection:
         self._task: asyncio.Task | None = None
         self._seq = 1
         self._ready = asyncio.Event()
+        self._last_error: Exception | None = None
 
     def add_listener(self, cb: UpdateCallback) -> Callable[[], None]:
         self._listeners.append(cb)
@@ -62,12 +63,19 @@ class RingAlarmConnection:
             cb()
 
     async def start(self, timeout: float = 20) -> None:
-        """Connect and wait for the first device list."""
+        """Connect and wait for the first device list.
+
+        Raises NoBaseStationError if there is no alarm here, RingError if it did not answer.
+        May be called again after a failure.
+        """
+        self._last_error = None
         self._task = asyncio.create_task(self._run())
         try:
             await asyncio.wait_for(self._ready.wait(), timeout)
         except TimeoutError as err:
             await self.stop()
+            if isinstance(self._last_error, NoBaseStationError):
+                raise self._last_error from err
             raise RingError("Timed out waiting for Ring Alarm device list") from err
 
     async def stop(self) -> None:
@@ -101,6 +109,7 @@ class RingAlarmConnection:
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
+                self._last_error = err
                 _LOGGER.warning("Ring alarm connection failed: %s", err)
             # One timer per outage: failed retries must not extend the grace period.
             if self.connected and not self._disconnect_timer:
@@ -117,8 +126,9 @@ class RingAlarmConnection:
         assets = [a for a in found if (a.get("kind") or "").startswith("base_station")]
         if not assets:
             kinds = ", ".join(sorted({str(a.get("kind")) for a in found})) or "none"
-            raise RingError(
+            raise NoBaseStationError(
                 f"No Ring Alarm base station at this location (asset kinds found: {kinds})")
+        self._last_error = None
         self.asset_id = assets[0]["uuid"]
         url = f"wss://{ticket['host']}/ws?authcode={ticket['ticket']}&ack=false"
         async with self._session.ws_connect(url, heartbeat=30) as ws:
