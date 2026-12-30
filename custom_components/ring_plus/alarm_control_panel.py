@@ -1,22 +1,31 @@
 """Ring Alarm panel."""
 from __future__ import annotations
 
+import voluptuous as vol
 from homeassistant.components.alarm_control_panel import (
     AlarmControlPanelEntity, AlarmControlPanelEntityFeature, AlarmControlPanelState)
 
 from aioring import RingError
+from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_platform
 
 from .entity import RingAlarmEntity
 
 MODE_STATE = {"none": AlarmControlPanelState.DISARMED, "some": AlarmControlPanelState.ARMED_HOME,
               "all": AlarmControlPanelState.ARMED_AWAY}
+ARM_MODES = {"home": "some", "away": "all"}
+# Door and window sensors only: an active motion sensor must keep protecting the house.
+BYPASSABLE = {"sensor.contact", "sensor.tilt", "sensor.zone"}
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities(
         RingAlarmPanel(conn, dev["zid"]) for conn, dev in entry.runtime_data.alarm_devices()
         if dev.get("deviceType") == "security-panel")
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        "arm_with_bypass", {vol.Required("mode"): vol.In(ARM_MODES)},
+        "async_arm_with_bypass", supports_response=SupportsResponse.OPTIONAL)
 
 
 class RingAlarmPanel(RingAlarmEntity, AlarmControlPanelEntity):
@@ -69,6 +78,13 @@ class RingAlarmPanel(RingAlarmEntity, AlarmControlPanelEntity):
 
     async def async_alarm_arm_away(self, code=None):
         await self._run(self._conn.set_mode(self._zid, "all"))
+
+    async def async_arm_with_bypass(self, mode: str) -> dict[str, list[str]]:
+        """Arm and leave the doors and windows that are open now unprotected."""
+        is_open = {zid: dev.get("name") or zid for zid, dev in self._conn.devices.items()
+                   if dev.get("deviceType") in BYPASSABLE and dev.get("faulted")}
+        await self._run(self._conn.set_mode(self._zid, ARM_MODES[mode], list(is_open)))
+        return {"bypassed": list(is_open.values())}
 
     async def async_alarm_trigger(self, code=None):
         """Sound the Ring Alarm siren (same as "Sound siren" in the Ring app)."""

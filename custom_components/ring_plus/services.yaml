@@ -1,0 +1,15 @@
+arm_with_bypass:
+  target:
+    entity:
+      integration: ring_plus
+      domain: alarm_control_panel
+  fields:
+    mode:
+      required: true
+      example: away
+      selector:
+        select:
+          translation_key: arm_mode
+          options:
+            - home
+            - away

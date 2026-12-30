@@ -25,7 +25,7 @@ Alarm data is **pushed** over Ring's websocket (near real-time). Cameras and doo
 **polled every 15 seconds**.
 
 Not supported yet: live video, camera settings/lights/sirens as controls, Z-Wave locks/switches/lights,
-panic buttons, bypassing open sensors when arming.
+panic buttons.
 
 ## Requirements
 
@@ -103,6 +103,21 @@ Entity names follow the device name from your Ring app. Diagnostic entities are 
 - `siren`: *Siren* on the alarm panel (sound or silence it)
 - `event`: *Arming blocked* on the alarm panel. It fires `not_ready` when the keypad or app asks
   to bypass open sensors, with the attributes `mode` (`home`/`away`) and `sensors` (their names)
+
+## Actions
+
+`ring_plus.arm_with_bypass` arms the alarm (`mode`: `home` or `away`) and ignores the doors and
+windows that are open at that moment. **They stay unprotected until you disarm and arm again**, even
+if you close them. Motion sensors are never bypassed. The response lists the bypassed sensors.
+
+```yaml
+- action: ring_plus.arm_with_bypass
+  target:
+    entity_id: alarm_control_panel.my_alarm
+  data:
+    mode: away
+  response_variable: result  # result["alarm_control_panel.my_alarm"].bypassed
+```
 
 ## Troubleshooting
 

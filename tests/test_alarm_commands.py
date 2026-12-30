@@ -41,6 +41,12 @@ def test_set_mode_payload_unchanged():
         "commandType": "security-panel.switch-mode", "data": {"mode": "all", "bypass": []}}
 
 
+def test_set_mode_payload_with_bypass():
+    msg = _run(lambda c: c.set_mode("panel", "all", ["door"]))
+    assert msg["body"][0]["command"]["v1"][0] == {
+        "commandType": "security-panel.switch-mode", "data": {"mode": "all", "bypass": ["door"]}}
+
+
 NOT_READY_MSG = {
     "msg": "DataUpdate", "datatype": "DeviceInfoDocType",
     "body": [{

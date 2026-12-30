@@ -15,7 +15,11 @@
   "options": {"step": {"init": {"title": "Device types",
               "description": "Choose which device types to import.",
               "data": {"device_types": "Device types"}}}},
-  "selector": {"device_types": {"options": {
+  "services": {"arm_with_bypass": {
+    "name": "Arm with bypass",
+    "description": "Arms the alarm and ignores the doors and windows that are open now. They stay unprotected until you disarm and arm again.",
+    "fields": {"mode": {"name": "Mode", "description": "Mode to arm."}}}},
+  "selector": {"arm_mode": {"options": {"home": "Home", "away": "Away"}}, "device_types": {"options": {
     "alarm_panel": "Alarm panel", "contact_sensors": "Contact sensors",
     "motion_sensors": "Motion sensors", "other_sensors": "Other sensors (glass break, tilt zones, panic)", "smoke_co": "Smoke & CO detectors",
     "flood_freeze": "Flood & freeze sensors", "base_station": "Base station", "keypads_sirens": "Keypads, sirens & extenders",
